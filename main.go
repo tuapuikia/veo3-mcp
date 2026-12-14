@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -211,7 +213,8 @@ func main() {
 		APIKey:  apiKey,
 		Backend: genai.BackendGeminiAPI,
 		HTTPOptions: genai.HTTPOptions{
-			Timeout: genai.Ptr(15 * time.Minute),
+			APIVersion: "v1beta",
+			Timeout:    genai.Ptr(15 * time.Minute),
 		},
 	})
 	if err != nil {
@@ -1367,27 +1370,73 @@ type OmniVideoOptions struct {
 	MaxDuration           int32
 }
 
+func extractGeminiFileID(rawURI string) string {
+	pathPart := rawURI
+	if u, err := url.Parse(rawURI); err == nil && u.Path != "" {
+		pathPart = u.Path
+	}
+	if idx := strings.Index(pathPart, "files/"); idx != -1 {
+		rest := pathPart[idx+len("files/"):]
+		if cut := strings.IndexAny(rest, "/:?#"); cut != -1 {
+			rest = rest[:cut]
+		}
+		return rest
+	}
+	trimmed := strings.TrimSuffix(pathPart, "/")
+	parts := strings.Split(trimmed, "/")
+	last := parts[len(parts)-1]
+	if cut := strings.IndexAny(last, ":?#"); cut != -1 {
+		last = last[:cut]
+	}
+	return last
+}
 func isOmniModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
 	return strings.Contains(lower, "omni")
 }
 
-func appendReferenceImageContents(contents []interactions.Content, refImages []*genai.VideoGenerationReferenceImage) []interactions.Content {
+func uploadImageForOmni(ctx context.Context, client *genai.Client, imgBytes []byte, mimeType string) (interactions.Content, error) {
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+	fmt.Fprintf(os.Stderr, "Uploading image (%d bytes, %s) to Gemini Files API...\n", len(imgBytes), mimeType)
+	file, err := client.Files.Upload(ctx, bytes.NewReader(imgBytes), &genai.UploadFileConfig{
+		MIMEType: mimeType,
+	})
+	if err != nil {
+		return interactions.Content{}, fmt.Errorf("failed to upload image to Gemini Files API: %w", err)
+	}
+
+	for file.State == genai.FileStateProcessing {
+		time.Sleep(2 * time.Second)
+		file, err = client.Files.Get(ctx, file.Name, nil)
+		if err != nil {
+			return interactions.Content{}, fmt.Errorf("failed to check uploaded image status: %w", err)
+		}
+	}
+	if file.State == genai.FileStateFailed {
+		return interactions.Content{}, fmt.Errorf("uploaded image processing failed: %v", file.Error)
+	}
+	fmt.Fprintf(os.Stderr, "Uploaded image active: %s\n", file.URI)
+
+	return interactions.NewContent(interactions.ImageContent{
+		URI:      genai.Ptr(file.URI),
+		MimeType: interactions.ImageContentMimeType(mimeType).ToPointer(),
+	}), nil
+}
+
+func appendReferenceImageContents(ctx context.Context, client *genai.Client, contents []interactions.Content, refImages []*genai.VideoGenerationReferenceImage) ([]interactions.Content, error) {
 	for _, ref := range refImages {
 		if ref == nil || ref.Image == nil || len(ref.Image.ImageBytes) == 0 {
 			continue
 		}
-		mime := ref.Image.MIMEType
-		if mime == "" {
-			mime = "image/png"
+		c, err := uploadImageForOmni(ctx, client, ref.Image.ImageBytes, ref.Image.MIMEType)
+		if err != nil {
+			return nil, err
 		}
-		b64 := base64.StdEncoding.EncodeToString(ref.Image.ImageBytes)
-		contents = append(contents, interactions.NewContent(interactions.ImageContent{
-			Data:     genai.Ptr(b64),
-			MimeType: interactions.ImageContentMimeType(mime).ToPointer(),
-		}))
+		contents = append(contents, c)
 	}
-	return contents
+	return contents, nil
 }
 
 func formatOmniPrompt(prompt, negativePrompt string) string {
@@ -1400,7 +1449,11 @@ func formatOmniPrompt(prompt, negativePrompt string) string {
 
 func generateOmniFromRefs(ctx context.Context, client *genai.Client, model, prompt string, refImages []*genai.VideoGenerationReferenceImage, opts OmniVideoOptions) (*VideoGenerationResponse, error) {
 	var contents []interactions.Content
-	contents = appendReferenceImageContents(contents, refImages)
+	var err error
+	contents, err = appendReferenceImageContents(ctx, client, contents, refImages)
+	if err != nil {
+		return nil, err
+	}
 	promptText := formatOmniPrompt(prompt, opts.NegativePrompt)
 	if len(refImages) > 0 && !strings.Contains(strings.ToLower(promptText), "reference") {
 		promptText = fmt.Sprintf("%s Use the given image(s) as subject/style references rather than literal starting frames.", promptText)
@@ -1412,20 +1465,17 @@ func generateOmniFromRefs(ctx context.Context, client *genai.Client, model, prom
 }
 
 func generateOmniFromFirstFrame(ctx context.Context, client *genai.Client, model, prompt string, imageBytes []byte, mimeType string) (*VideoGenerationResponse, error) {
-	if mimeType == "" {
-		mimeType = "image/png"
+	imgContent, err := uploadImageForOmni(ctx, client, imageBytes, mimeType)
+	if err != nil {
+		return nil, err
 	}
-	b64 := base64.StdEncoding.EncodeToString(imageBytes)
 	promptText := prompt
 	lower := strings.ToLower(promptText)
 	if !strings.Contains(lower, "starting frame") && !strings.Contains(lower, "first frame") {
 		promptText = fmt.Sprintf("%s Use this image as the starting frame.", promptText)
 	}
 	contents := []interactions.Content{
-		interactions.NewContent(interactions.ImageContent{
-			Data:     genai.Ptr(b64),
-			MimeType: interactions.ImageContentMimeType(mimeType).ToPointer(),
-		}),
+		imgContent,
 		interactions.NewContent(interactions.TextContent{
 			Text: promptText,
 		}),
@@ -1442,7 +1492,11 @@ func generateOmniExtend(ctx context.Context, client *genai.Client, model, prompt
 			URI: genai.Ptr(video.URI),
 		}))
 	}
-	contents = appendReferenceImageContents(contents, refImages)
+	var err error
+	contents, err = appendReferenceImageContents(ctx, client, contents, refImages)
+	if err != nil {
+		return nil, err
+	}
 
 	promptText := formatOmniPrompt(prompt, opts.NegativePrompt)
 	lower := strings.ToLower(promptText)
@@ -1503,7 +1557,8 @@ func generateOmniVideoHelper(ctx context.Context, client *genai.Client, model st
 	}
 
 	res, err := client.Interactions.Create(ctx, operations.CreateInteractionRequest{
-		Body: operations.NewCreateInteractionRequestBody(reqBody),
+		APIVersion: genai.Ptr("v1beta"),
+		Body:       operations.NewCreateInteractionRequestBody(reqBody),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("omni generation request failed: %w", err)
@@ -1511,13 +1566,33 @@ func generateOmniVideoHelper(ctx context.Context, client *genai.Client, model st
 	if res == nil || res.Interaction == nil {
 		return nil, fmt.Errorf("omni generation returned an empty interaction response")
 	}
-	if len(res.Interaction.Errors) > 0 {
-		return nil, fmt.Errorf("omni generation returned errors: %v", res.Interaction.Errors)
+	interaction := res.Interaction
+	maxPollTime := 15 * time.Minute
+	for interaction.Status == interactions.InteractionStatusInProgress && interaction.ID != nil {
+		if time.Since(startTime) > maxPollTime {
+			return nil, fmt.Errorf("omni interaction polling timed out after %v", maxPollTime)
+		}
+		fmt.Fprintf(os.Stderr, "Omni interaction %s in progress... Elapsed: %.1fs\n", *interaction.ID, time.Since(startTime).Seconds())
+		time.Sleep(5 * time.Second)
+		pollRes, pollErr := client.Interactions.Get(ctx, operations.GetInteractionByIDRequest{
+			APIVersion: genai.Ptr("v1beta"),
+			ID:         *interaction.ID,
+		})
+		if pollErr != nil {
+			return nil, fmt.Errorf("failed to poll Omni interaction status: %w", pollErr)
+		}
+		if pollRes != nil && pollRes.Interaction != nil {
+			interaction = pollRes.Interaction
+		}
 	}
-	if res.Interaction.OutputVideo == nil {
+
+	if len(interaction.Errors) > 0 {
+		return nil, fmt.Errorf("omni generation returned errors: %v", interaction.Errors)
+	}
+	if interaction.OutputVideo == nil {
 		extra := ""
-		if res.Interaction.OutputText != nil && *res.Interaction.OutputText != "" {
-			extra = fmt.Sprintf(" (output_text: %s)", *res.Interaction.OutputText)
+		if interaction.OutputText != nil && *interaction.OutputText != "" {
+			extra = fmt.Sprintf(" (output_text: %s)", *interaction.OutputText)
 		}
 		return nil, fmt.Errorf("omni generation completed without video output%s", extra)
 	}
@@ -1525,18 +1600,16 @@ func generateOmniVideoHelper(ctx context.Context, client *genai.Client, model st
 	var data []byte
 	var videoURI string
 
-	if res.Interaction.OutputVideo.Data != nil && *res.Interaction.OutputVideo.Data != "" {
-		data, err = base64.StdEncoding.DecodeString(*res.Interaction.OutputVideo.Data)
+	if interaction.OutputVideo.Data != nil && *interaction.OutputVideo.Data != "" {
+		data, err = base64.StdEncoding.DecodeString(*interaction.OutputVideo.Data)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode base64 video data: %w", err)
 		}
-	} else if res.Interaction.OutputVideo.URI != nil && *res.Interaction.OutputVideo.URI != "" {
-		videoURI = *res.Interaction.OutputVideo.URI
-		parts := strings.Split(strings.TrimSuffix(videoURI, "/"), "/")
-		fileName := parts[len(parts)-1]
+	} else if interaction.OutputVideo.URI != nil && *interaction.OutputVideo.URI != "" {
+		videoURI = *interaction.OutputVideo.URI
+		fileName := extractGeminiFileID(videoURI)
 
 		fmt.Fprintf(os.Stderr, "Waiting for Omni video file %s to become ACTIVE...\n", fileName)
-		maxPollTime := 15 * time.Minute
 		var fileInfo *genai.File
 		for {
 			if time.Since(startTime) > maxPollTime {
@@ -1587,8 +1660,8 @@ func generateOmniVideoHelper(ctx context.Context, client *genai.Client, model st
 	}
 
 	var interactionID string
-	if res.Interaction.ID != nil {
-		interactionID = *res.Interaction.ID
+	if interaction.ID != nil {
+		interactionID = *interaction.ID
 	}
 
 	return &VideoGenerationResponse{
@@ -1656,12 +1729,21 @@ func getVideoInfoHelper(fullPath string) (*VideoInfoResponse, error) {
 	}, nil
 }
 
+func truncateErrorText(msg string, maxLen int) string {
+	if len(msg) <= maxLen {
+		return msg
+	}
+	return msg[:maxLen] + "... [truncated]"
+}
+
 func formatJSONResult(res any, err error) (*mcp.CallToolResult, any, error) {
 	if err != nil {
+		errMsg := truncateErrorText(err.Error(), 4000)
+		fmt.Fprintf(os.Stderr, "Tool error: %s\n", errMsg)
 		return &mcp.CallToolResult{
 			IsError: true,
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: err.Error()},
+				&mcp.TextContent{Text: errMsg},
 			},
 		}, nil, nil
 	}

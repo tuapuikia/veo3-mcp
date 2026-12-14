@@ -203,3 +203,34 @@ func TestParseModelAndPrompt(t *testing.T) {
 	}
 }
 
+func TestExtractGeminiFileID(t *testing.T) {
+	tests := []struct {
+		name string
+		uri  string
+		want string
+	}{
+		{
+			name: "Download URL with alt=media",
+			uri:  "https://generativelanguage.googleapis.com/v1beta/files/abc123_XYZ:download?alt=media",
+			want: "abc123_XYZ",
+		},
+		{
+			name: "Standard file URL",
+			uri:  "https://generativelanguage.googleapis.com/v1beta/files/file-998877",
+			want: "file-998877",
+		},
+		{
+			name: "Short files prefix with query",
+			uri:  "files/myvid123?alt=media",
+			want: "myvid123",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extractGeminiFileID(tt.uri); got != tt.want {
+				t.Errorf("extractGeminiFileID(%q) = %q, want %q", tt.uri, got, tt.want)
+			}
+		})
+	}
+}
+
