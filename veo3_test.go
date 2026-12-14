@@ -128,8 +128,8 @@ func TestGetDefaultModel(t *testing.T) {
 
 	// 1. When environment is unset
 	os.Unsetenv("VEO_DEFAULT_MODEL")
-	if m := getDefaultModel(); m != "veo-3.1-fast-generate-preview" {
-		t.Errorf("expected default model 'veo-3.1-fast-generate-preview', got: '%s'", m)
+	if m := getDefaultModel(); m != "gemini-omni-1.2-flash" {
+		t.Errorf("expected default model 'gemini-omni-1.2-flash', got: '%s'", m)
 	}
 
 	// 2. When environment is set
@@ -151,6 +151,18 @@ func TestParseModelAndPrompt(t *testing.T) {
 			inputPrompt:  "a dog running on the beach",
 			expectPrompt: "a dog running on the beach",
 			expectModel:  "",
+		},
+		{
+			name:         "Omni 1.2 Flash exact model",
+			inputPrompt:  "a dog running on the beach using model gemini-omni-1.2-flash",
+			expectPrompt: "a dog running on the beach",
+			expectModel:  "gemini-omni-1.2-flash",
+		},
+		{
+			name:         "Natural language omni flash",
+			inputPrompt:  "a dog running on the beach with omni flash",
+			expectPrompt: "a dog running on the beach",
+			expectModel:  "gemini-omni-1.2-flash",
 		},
 		{
 			name:         "Exact model 3.1-lite matching",

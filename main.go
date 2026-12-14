@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/interactions"
+	"google.golang.org/genai/interactions/models/operations"
 )
 
 // Response structures matching Python server exactly
@@ -29,6 +32,7 @@ type VideoGenerationResponse struct {
 	FileSize       int64    `json:"file_size"`
 	AspectRatio    string   `json:"aspect_ratio"`
 	VideoURI       string   `json:"video_uri,omitempty"`
+	InteractionID  string   `json:"interaction_id,omitempty"`
 }
 
 type VideoFileInfo struct {
@@ -114,20 +118,21 @@ type GenerateVideoFromImageArgs struct {
 }
 
 type ExtendVideoArgs struct {
-	Prompt           string               `json:"prompt"`
-	VideoURI         string               `json:"video_uri,omitempty"`
-	VideoPath        string               `json:"video_path,omitempty"`
-	Model            string               `json:"model,omitempty"`
-	AspectRatio      string               `json:"aspect_ratio,omitempty"`
-	Resolution       string               `json:"resolution,omitempty"`
-	DurationSeconds  *int32               `json:"duration_seconds,omitempty"`
-	FPS              *int32               `json:"fps,omitempty"`
-	NegativePrompt   string               `json:"negative_prompt,omitempty"`
-	EnhancePrompt    *bool                `json:"enhance_prompt,omitempty"`
-	GenerateAudio    *bool                `json:"generate_audio,omitempty"`
-	Seed             *int32               `json:"seed,omitempty"`
-	PersonGeneration string               `json:"person_generation,omitempty"`
-	ReferenceImages  []ReferenceImageArgs `json:"reference_images,omitempty"`
+	Prompt                string               `json:"prompt"`
+	VideoURI              string               `json:"video_uri,omitempty"`
+	VideoPath             string               `json:"video_path,omitempty"`
+	PreviousInteractionID string               `json:"previous_interaction_id,omitempty"`
+	Model                 string               `json:"model,omitempty"`
+	AspectRatio           string               `json:"aspect_ratio,omitempty"`
+	Resolution            string               `json:"resolution,omitempty"`
+	DurationSeconds       *int32               `json:"duration_seconds,omitempty"`
+	FPS                   *int32               `json:"fps,omitempty"`
+	NegativePrompt        string               `json:"negative_prompt,omitempty"`
+	EnhancePrompt         *bool                `json:"enhance_prompt,omitempty"`
+	GenerateAudio         *bool                `json:"generate_audio,omitempty"`
+	Seed                  *int32               `json:"seed,omitempty"`
+	PersonGeneration      string               `json:"person_generation,omitempty"`
+	ReferenceImages       []ReferenceImageArgs `json:"reference_images,omitempty"`
 }
 
 type SegmentArgs struct {
@@ -205,6 +210,9 @@ func main() {
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		APIKey:  apiKey,
 		Backend: genai.BackendGeminiAPI,
+		HTTPOptions: genai.HTTPOptions{
+			Timeout: genai.Ptr(15 * time.Minute),
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to initialize Gemini Client: %v\n", err)
@@ -220,7 +228,7 @@ func main() {
 	// --- generate_video ---
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "generate_video",
-		Description: "Text-to-Video: Generate a video using Google Veo 3 from a text prompt. Supports reference_images to guide subject/style consistency (does NOT treat images as the first/starting frame of the video).",
+		Description: "Text-to-Video & Reference-to-Video: Generate a video using Gemini Omni 1.2 Flash from a text prompt. Supports up to 6 reference_images to guide subject/style consistency (does NOT treat images as the first/starting frame).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -230,8 +238,8 @@ func main() {
 				},
 				"model": map[string]any{
 					"type":        "string",
-					"description": "Veo model to use (defaults to veo-3.1-fast-generate-preview; other valid models: veo-3.1-generate-preview, veo-3.1-lite-generate-preview, veo-2.0-generate-001; arbitrary custom models are also accepted)",
-					"default":     "veo-3.1-fast-generate-preview",
+					"description": "Video generation model to use (defaults to gemini-omni-1.2-flash; arbitrary custom models are also accepted)",
+					"default":     "gemini-omni-1.2-flash",
 				},
 				"aspect_ratio": map[string]any{
 					"type":        "string",
@@ -240,12 +248,12 @@ func main() {
 				},
 				"resolution": map[string]any{
 					"type":        "string",
-					"description": "Resolution: '720p' or '1080p'",
-					"enum":        []string{"720p", "1080p"},
+					"description": "Resolution: '360p', '720p', '1080p', or '4k' (defaults to 720p)",
+					"enum":        []string{"360p", "720p", "1080p", "4k"},
 				},
 				"duration_seconds": map[string]any{
 					"type":        "integer",
-					"description": "Duration of the clip in seconds",
+					"description": "Duration of the clip in seconds (3 to 15 seconds for Gemini Omni 1.2 Flash)",
 				},
 				"fps": map[string]any{
 					"type":        "integer",
@@ -335,7 +343,29 @@ func main() {
 			model = getDefaultModel()
 		}
 
-		// Prepare Config
+		// Resolve Reference Images
+		if len(toolArgs.ReferenceImages) == 0 && toolArgs.ReferenceImagesJSON != "" {
+			var parsedRefs []ReferenceImageArgs
+			if err := json.Unmarshal([]byte(toolArgs.ReferenceImagesJSON), &parsedRefs); err == nil {
+				toolArgs.ReferenceImages = parsedRefs
+			}
+		}
+		refImages, err := resolveReferenceImages(toolArgs.ReferenceImages)
+		if err != nil {
+			return formatJSONResult(nil, err)
+		}
+
+		if isOmniModel(model) {
+			res, err := generateOmniFromRefs(ctx, client, model, prompt, refImages, OmniVideoOptions{
+				AspectRatio:     toolArgs.AspectRatio,
+				Resolution:      toolArgs.Resolution,
+				DurationSeconds: toolArgs.DurationSeconds,
+				NegativePrompt:  toolArgs.NegativePrompt,
+			})
+			return formatJSONResult(res, err)
+		}
+
+		// Prepare legacy Veo Config
 		config := &genai.GenerateVideosConfig{
 			AspectRatio:      toolArgs.AspectRatio,
 			Resolution:       toolArgs.Resolution,
@@ -348,18 +378,6 @@ func main() {
 		}
 		if toolArgs.EnhancePrompt != nil {
 			config.EnhancePrompt = *toolArgs.EnhancePrompt
-		}
-
-		// Resolve Reference Images
-		if len(toolArgs.ReferenceImages) == 0 && toolArgs.ReferenceImagesJSON != "" {
-			var parsedRefs []ReferenceImageArgs
-			if err := json.Unmarshal([]byte(toolArgs.ReferenceImagesJSON), &parsedRefs); err == nil {
-				toolArgs.ReferenceImages = parsedRefs
-			}
-		}
-		refImages, err := resolveReferenceImages(toolArgs.ReferenceImages)
-		if err != nil {
-			return formatJSONResult(nil, err)
 		}
 
 		source := &genai.GenerateVideosSource{
@@ -387,8 +405,8 @@ func main() {
 				},
 				"model": map[string]any{
 					"type":        "string",
-					"description": "Veo model to use (defaults to veo-3.1-fast-generate-preview; other valid models: veo-3.1-generate-preview, veo-3.1-lite-generate-preview, veo-2.0-generate-001; arbitrary custom models are also accepted)",
-					"default":     "veo-3.1-fast-generate-preview",
+					"description": "Video generation model to use (defaults to gemini-omni-1.2-flash; arbitrary custom models are also accepted)",
+					"default":     "gemini-omni-1.2-flash",
 				},
 			},
 			"required": []string{"prompt", "image_path"},
@@ -445,6 +463,11 @@ func main() {
 			mimeType = "image/webp"
 		}
 
+		if isOmniModel(model) {
+			res, err := generateOmniFromFirstFrame(ctx, client, model, prompt, imageBytes, mimeType)
+			return formatJSONResult(res, err)
+		}
+
 		img := &genai.Image{
 			ImageBytes: imageBytes,
 			MIMEType:   mimeType,
@@ -462,7 +485,7 @@ func main() {
 	// --- extend_video ---
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "extend_video",
-		Description: "Extend a previously generated Veo video by 7 seconds. Veo 3.1 & 3.1 Fast only. Input video must be 141s or less.",
+		Description: "Extend a previously generated video (3-10s per turn, up to 30s total with Gemini Omni 1.2 Flash).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -472,16 +495,20 @@ func main() {
 				},
 				"video_uri": map[string]any{
 					"type":        "string",
-					"description": "Gemini API URI of previously generated video to extend (preferred, starts with https:// or gs://)",
+					"description": "Gemini API URI of previously generated video to extend (starts with https:// or files/)",
 				},
 				"video_path": map[string]any{
 					"type":        "string",
 					"description": "Path to local video file of a previously generated video to extend",
 				},
+				"previous_interaction_id": map[string]any{
+					"type":        "string",
+					"description": "Optional Interaction ID from a previous Omni generation for turn-by-turn extension/editing",
+				},
 				"model": map[string]any{
 					"type":        "string",
-					"description": "Veo model to use (Veo 3.1 or Veo 3.1 Fast only; Lite is not supported for extension)",
-					"default":     "veo-3.1-fast-generate-preview",
+					"description": "Video generation model to use (defaults to gemini-omni-1.2-flash)",
+					"default":     "gemini-omni-1.2-flash",
 				},
 				"aspect_ratio": map[string]any{
 					"type":        "string",
@@ -490,8 +517,8 @@ func main() {
 				},
 				"resolution": map[string]any{
 					"type":        "string",
-					"description": "Resolution: '720p' or '1080p'",
-					"enum":        []string{"720p", "1080p"},
+					"description": "Resolution: '360p', '720p', '1080p', or '4k'",
+					"enum":        []string{"360p", "720p", "1080p", "4k"},
 				},
 				"duration_seconds": map[string]any{
 					"type":        "integer",
@@ -535,8 +562,8 @@ func main() {
 			return formatJSONResult(nil, fmt.Errorf("prompt cannot be empty"))
 		}
 
-		if toolArgs.VideoURI == "" && toolArgs.VideoPath == "" {
-			return formatJSONResult(nil, fmt.Errorf("either video_uri or video_path must be provided to extend a video"))
+		if toolArgs.VideoURI == "" && toolArgs.VideoPath == "" && toolArgs.PreviousInteractionID == "" {
+			return formatJSONResult(nil, fmt.Errorf("either video_uri, video_path, or previous_interaction_id must be provided to extend a video"))
 		}
 
 		model := toolArgs.Model
@@ -554,10 +581,33 @@ func main() {
 			model = getDefaultModel()
 		}
 
-		// Reference images are not supported for video extensions in Google GenAI API
-		var refImages []*genai.VideoGenerationReferenceImage
-		if len(toolArgs.ReferenceImages) > 0 {
-			fmt.Fprintf(os.Stderr, "Warning: Reference images are not supported for video extensions. Skipping reference images.\n")
+		refImages, err := resolveReferenceImages(toolArgs.ReferenceImages)
+		if err != nil {
+			return formatJSONResult(nil, err)
+		}
+
+		if isOmniModel(model) {
+			var video *genai.Video
+			if toolArgs.PreviousInteractionID == "" {
+				video, err = resolveVideo(ctx, client, toolArgs.VideoURI, toolArgs.VideoPath)
+				if err != nil {
+					return formatJSONResult(nil, err)
+				}
+			}
+			res, err := generateOmniExtend(ctx, client, model, prompt, video, refImages, OmniVideoOptions{
+				AspectRatio:           toolArgs.AspectRatio,
+				Resolution:            toolArgs.Resolution,
+				DurationSeconds:       toolArgs.DurationSeconds,
+				NegativePrompt:        toolArgs.NegativePrompt,
+				PreviousInteractionID: toolArgs.PreviousInteractionID,
+			})
+			return formatJSONResult(res, err)
+		}
+
+		// Legacy Veo path: reference images are not supported for Veo extensions
+		if len(refImages) > 0 {
+			fmt.Fprintf(os.Stderr, "Warning: Reference images are not supported for legacy Veo extensions. Skipping reference images.\n")
+			refImages = nil
 		}
 
 		// Resolve the video source
@@ -653,8 +703,8 @@ func main() {
 				},
 				"model": map[string]any{
 					"type":        "string",
-					"description": "Veo model to use (Veo 3.1 or Veo 3.1 Fast; Lite is not supported for extension)",
-					"default":     "veo-3.1-fast-generate-preview",
+					"description": "Video generation model to use (defaults to gemini-omni-1.2-flash)",
+					"default":     "gemini-omni-1.2-flash",
 				},
 				"aspect_ratio": map[string]any{
 					"type":        "string",
@@ -663,8 +713,8 @@ func main() {
 				},
 				"resolution": map[string]any{
 					"type":        "string",
-					"description": "Resolution: '720p' or '1080p'",
-					"enum":        []string{"720p", "1080p"},
+					"description": "Resolution: '360p', '720p', '1080p', or '4k'",
+					"enum":        []string{"360p", "720p", "1080p", "4k"},
 				},
 				"duration_seconds": map[string]any{
 					"type":        "integer",
@@ -804,55 +854,77 @@ func main() {
 
 			// Resolve reference images for this segment (fallback to global if segment specific ones are empty)
 			var segmentRefImages []*genai.VideoGenerationReferenceImage
-			if i == 0 {
-				if len(seg.ReferenceImages) > 0 {
-					segmentRefImages, err = resolveReferenceImages(seg.ReferenceImages)
-					if err != nil {
-						return formatJSONResult(nil, err)
-					}
-				} else {
-					segmentRefImages = globalRefImages
-				}
-			} else if len(seg.ReferenceImages) > 0 || len(toolArgs.ReferenceImages) > 0 {
-				fmt.Fprintf(os.Stderr, "Warning: Reference images are not supported for extended segments (Segment %d+). Skipping reference images for this segment.\n", i+1)
-			}
-
-			var source *genai.GenerateVideosSource
-			if i == 0 {
-				// Base video
-				source = &genai.GenerateVideosSource{
-					Prompt: promptStr,
+			if len(seg.ReferenceImages) > 0 {
+				segmentRefImages, err = resolveReferenceImages(seg.ReferenceImages)
+				if err != nil {
+					return formatJSONResult(nil, err)
 				}
 			} else {
-				// Extend from previous segment's URI
-				prevSegment := segments[i-1]
-				source = &genai.GenerateVideosSource{
-					Prompt: promptStr,
-					Video: &genai.Video{
-						URI: prevSegment.VideoURI,
-					},
-				}
+				segmentRefImages = globalRefImages
 			}
 
 			fmt.Fprintf(os.Stderr, "Generating segment %d/%d: %s\n", i+1, len(runSegments), promptStr)
-			res, err := generateVideoHelper(ctx, client, model, source, config, segmentRefImages)
-			if err != nil && i > 0 {
-				fmt.Fprintf(os.Stderr, "Warning: video extension failed (%v). Falling back to standalone video generation for segment %d.\n", err, i+1)
-				// Fall back to standalone generation
-				standaloneSource := &genai.GenerateVideosSource{
-					Prompt: promptStr,
+			var res *VideoGenerationResponse
+			if isOmniModel(model) {
+				opts := OmniVideoOptions{
+					AspectRatio:     toolArgs.AspectRatio,
+					Resolution:      toolArgs.Resolution,
+					DurationSeconds: toolArgs.DurationSeconds,
+					NegativePrompt:  toolArgs.NegativePrompt,
 				}
-				// For fallback, use the segment's reference images if provided, or fallback to global fallback reference images
-				var fallbackRefImages []*genai.VideoGenerationReferenceImage
-				if len(seg.ReferenceImages) > 0 {
-					fallbackRefImages, err = resolveReferenceImages(seg.ReferenceImages)
+				if i == 0 {
+					res, err = generateOmniFromRefs(ctx, client, model, promptStr, segmentRefImages, opts)
+				} else {
+					prevSegment := segments[i-1]
+					opts.PreviousInteractionID = prevSegment.InteractionID
+					var prevVideo *genai.Video
+					if opts.PreviousInteractionID == "" && prevSegment.VideoURI != "" {
+						prevVideo = &genai.Video{URI: prevSegment.VideoURI}
+					}
+					res, err = generateOmniExtend(ctx, client, model, promptStr, prevVideo, segmentRefImages, opts)
 					if err != nil {
-						return formatJSONResult(nil, err)
+						fmt.Fprintf(os.Stderr, "Warning: Omni video extension failed (%v). Falling back to standalone video generation for segment %d.\n", err, i+1)
+						opts.PreviousInteractionID = ""
+						res, err = generateOmniFromRefs(ctx, client, model, promptStr, segmentRefImages, opts)
+					}
+				}
+			} else {
+				if i > 0 && (len(seg.ReferenceImages) > 0 || len(toolArgs.ReferenceImages) > 0) {
+					fmt.Fprintf(os.Stderr, "Warning: Reference images are not supported for legacy Veo extended segments (Segment %d+). Skipping reference images for this segment.\n", i+1)
+					segmentRefImages = nil
+				}
+				var source *genai.GenerateVideosSource
+				if i == 0 {
+					source = &genai.GenerateVideosSource{
+						Prompt: promptStr,
 					}
 				} else {
-					fallbackRefImages = globalRefImages
+					prevSegment := segments[i-1]
+					source = &genai.GenerateVideosSource{
+						Prompt: promptStr,
+						Video: &genai.Video{
+							URI: prevSegment.VideoURI,
+						},
+					}
 				}
-				res, err = generateVideoHelper(ctx, client, model, standaloneSource, config, fallbackRefImages)
+
+				res, err = generateVideoHelper(ctx, client, model, source, config, segmentRefImages)
+				if err != nil && i > 0 {
+					fmt.Fprintf(os.Stderr, "Warning: video extension failed (%v). Falling back to standalone video generation for segment %d.\n", err, i+1)
+					standaloneSource := &genai.GenerateVideosSource{
+						Prompt: promptStr,
+					}
+					var fallbackRefImages []*genai.VideoGenerationReferenceImage
+					if len(seg.ReferenceImages) > 0 {
+						fallbackRefImages, err = resolveReferenceImages(seg.ReferenceImages)
+						if err != nil {
+							return formatJSONResult(nil, err)
+						}
+					} else {
+						fallbackRefImages = globalRefImages
+					}
+					res, err = generateVideoHelper(ctx, client, model, standaloneSource, config, fallbackRefImages)
+				}
 			}
 
 			if err != nil {
@@ -898,6 +970,34 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Listing videos in output directory: %s\n", outputDir)
 		res, err := listVideosHelper()
 		return formatJSONResult(res, err)
+	})
+
+	// --- list_models ---
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_models",
+		Description: "List available Gemini/Veo models and their supported actions",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args json.RawMessage) (*mcp.CallToolResult, any, error) {
+		type modelInfo struct {
+			Name             string   `json:"name"`
+			DisplayName      string   `json:"display_name,omitempty"`
+			SupportedActions []string `json:"supported_actions,omitempty"`
+		}
+		var models []modelInfo
+		for m, err := range client.Models.All(ctx) {
+			if err != nil {
+				return formatJSONResult(nil, fmt.Errorf("failed to list models: %w", err))
+			}
+			models = append(models, modelInfo{
+				Name:             m.Name,
+				DisplayName:      m.DisplayName,
+				SupportedActions: m.SupportedActions,
+			})
+		}
+		return formatJSONResult(map[string]any{"models": models, "count": len(models)}, nil)
 	})
 
 	// --- get_video_info ---
@@ -1256,6 +1356,255 @@ func generateVideoHelper(ctx context.Context, client *genai.Client, model string
 	}, nil
 }
 
+// OmniVideoOptions configures video generation for Gemini Omni 1.2 Flash via the Interactions API.
+type OmniVideoOptions struct {
+	AspectRatio           string
+	Resolution            string
+	DurationSeconds       *int32
+	NegativePrompt        string
+	Task                  string
+	PreviousInteractionID string
+	MaxDuration           int32
+}
+
+func isOmniModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(lower, "omni")
+}
+
+func appendReferenceImageContents(contents []interactions.Content, refImages []*genai.VideoGenerationReferenceImage) []interactions.Content {
+	for _, ref := range refImages {
+		if ref == nil || ref.Image == nil || len(ref.Image.ImageBytes) == 0 {
+			continue
+		}
+		mime := ref.Image.MIMEType
+		if mime == "" {
+			mime = "image/png"
+		}
+		b64 := base64.StdEncoding.EncodeToString(ref.Image.ImageBytes)
+		contents = append(contents, interactions.NewContent(interactions.ImageContent{
+			Data:     genai.Ptr(b64),
+			MimeType: interactions.ImageContentMimeType(mime).ToPointer(),
+		}))
+	}
+	return contents
+}
+
+func formatOmniPrompt(prompt, negativePrompt string) string {
+	trimmedNeg := strings.TrimSpace(negativePrompt)
+	if trimmedNeg == "" {
+		return prompt
+	}
+	return fmt.Sprintf("%s\nAvoid: %s", prompt, trimmedNeg)
+}
+
+func generateOmniFromRefs(ctx context.Context, client *genai.Client, model, prompt string, refImages []*genai.VideoGenerationReferenceImage, opts OmniVideoOptions) (*VideoGenerationResponse, error) {
+	var contents []interactions.Content
+	contents = appendReferenceImageContents(contents, refImages)
+	promptText := formatOmniPrompt(prompt, opts.NegativePrompt)
+	if len(refImages) > 0 && !strings.Contains(strings.ToLower(promptText), "reference") {
+		promptText = fmt.Sprintf("%s Use the given image(s) as subject/style references rather than literal starting frames.", promptText)
+	}
+	contents = append(contents, interactions.NewContent(interactions.TextContent{
+		Text: promptText,
+	}))
+	return generateOmniVideoHelper(ctx, client, model, contents, prompt, opts)
+}
+
+func generateOmniFromFirstFrame(ctx context.Context, client *genai.Client, model, prompt string, imageBytes []byte, mimeType string) (*VideoGenerationResponse, error) {
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+	b64 := base64.StdEncoding.EncodeToString(imageBytes)
+	promptText := prompt
+	lower := strings.ToLower(promptText)
+	if !strings.Contains(lower, "starting frame") && !strings.Contains(lower, "first frame") {
+		promptText = fmt.Sprintf("%s Use this image as the starting frame.", promptText)
+	}
+	contents := []interactions.Content{
+		interactions.NewContent(interactions.ImageContent{
+			Data:     genai.Ptr(b64),
+			MimeType: interactions.ImageContentMimeType(mimeType).ToPointer(),
+		}),
+		interactions.NewContent(interactions.TextContent{
+			Text: promptText,
+		}),
+	}
+	return generateOmniVideoHelper(ctx, client, model, contents, prompt, OmniVideoOptions{
+		Task: string(interactions.TaskImageToVideo),
+	})
+}
+
+func generateOmniExtend(ctx context.Context, client *genai.Client, model, prompt string, video *genai.Video, refImages []*genai.VideoGenerationReferenceImage, opts OmniVideoOptions) (*VideoGenerationResponse, error) {
+	var contents []interactions.Content
+	if opts.PreviousInteractionID == "" && video != nil && video.URI != "" {
+		contents = append(contents, interactions.NewContent(interactions.VideoContent{
+			URI: genai.Ptr(video.URI),
+		}))
+	}
+	contents = appendReferenceImageContents(contents, refImages)
+
+	promptText := formatOmniPrompt(prompt, opts.NegativePrompt)
+	lower := strings.ToLower(promptText)
+	if !strings.Contains(lower, "extend") && !strings.Contains(lower, "continue") {
+		promptText = fmt.Sprintf("Extend this video. %s", promptText)
+	}
+	contents = append(contents, interactions.NewContent(interactions.TextContent{
+		Text: promptText,
+	}))
+	opts.MaxDuration = 10
+	return generateOmniVideoHelper(ctx, client, model, contents, prompt, opts)
+}
+
+func generateOmniVideoHelper(ctx context.Context, client *genai.Client, model string, contents []interactions.Content, promptDisplay string, opts OmniVideoOptions) (*VideoGenerationResponse, error) {
+	startTime := time.Now()
+	fmt.Fprintf(os.Stderr, "Starting Omni video generation via Interactions API. Model: %s, Prompt: %s\n", model, promptDisplay)
+
+	videoFormat := interactions.VideoResponseFormat{
+		Delivery: interactions.VideoResponseFormatDeliveryURI.ToPointer(),
+	}
+	if opts.AspectRatio != "" {
+		videoFormat.AspectRatio = interactions.VideoResponseFormatAspectRatio(opts.AspectRatio).ToPointer()
+	}
+	if opts.Resolution != "" {
+		resLower := strings.ToLower(strings.TrimSpace(opts.Resolution))
+		videoFormat.Resolution = interactions.Resolution(resLower).ToPointer()
+	}
+	if opts.DurationSeconds != nil {
+		d := *opts.DurationSeconds
+		maxDur := opts.MaxDuration
+		if maxDur <= 0 {
+			maxDur = 15
+		}
+		if d < 3 {
+			d = 3
+		} else if d > maxDur {
+			d = maxDur
+		}
+		videoFormat.Duration = genai.Ptr(fmt.Sprintf("%ds", d))
+	}
+
+	reqBody := interactions.CreateModelInteraction{
+		Model: interactions.Model(model),
+		Input: genai.Ptr(interactions.NewInteractionsInput(contents)),
+		ResponseFormat: genai.Ptr(interactions.NewCreateModelInteractionResponseFormat(
+			interactions.NewResponseFormat(videoFormat),
+		)),
+	}
+	if opts.Task != "" && opts.PreviousInteractionID == "" {
+		reqBody.GenerationConfig = &interactions.GenerationConfig{
+			VideoConfig: &interactions.VideoConfig{
+				Task: interactions.Task(opts.Task).ToPointer(),
+			},
+		}
+	}
+	if opts.PreviousInteractionID != "" {
+		reqBody.PreviousInteractionID = genai.Ptr(opts.PreviousInteractionID)
+	}
+
+	res, err := client.Interactions.Create(ctx, operations.CreateInteractionRequest{
+		Body: operations.NewCreateInteractionRequestBody(reqBody),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("omni generation request failed: %w", err)
+	}
+	if res == nil || res.Interaction == nil {
+		return nil, fmt.Errorf("omni generation returned an empty interaction response")
+	}
+	if len(res.Interaction.Errors) > 0 {
+		return nil, fmt.Errorf("omni generation returned errors: %v", res.Interaction.Errors)
+	}
+	if res.Interaction.OutputVideo == nil {
+		extra := ""
+		if res.Interaction.OutputText != nil && *res.Interaction.OutputText != "" {
+			extra = fmt.Sprintf(" (output_text: %s)", *res.Interaction.OutputText)
+		}
+		return nil, fmt.Errorf("omni generation completed without video output%s", extra)
+	}
+
+	var data []byte
+	var videoURI string
+
+	if res.Interaction.OutputVideo.Data != nil && *res.Interaction.OutputVideo.Data != "" {
+		data, err = base64.StdEncoding.DecodeString(*res.Interaction.OutputVideo.Data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode base64 video data: %w", err)
+		}
+	} else if res.Interaction.OutputVideo.URI != nil && *res.Interaction.OutputVideo.URI != "" {
+		videoURI = *res.Interaction.OutputVideo.URI
+		parts := strings.Split(strings.TrimSuffix(videoURI, "/"), "/")
+		fileName := parts[len(parts)-1]
+
+		fmt.Fprintf(os.Stderr, "Waiting for Omni video file %s to become ACTIVE...\n", fileName)
+		maxPollTime := 15 * time.Minute
+		var fileInfo *genai.File
+		for {
+			if time.Since(startTime) > maxPollTime {
+				return nil, fmt.Errorf("omni video file polling timed out after %v", maxPollTime)
+			}
+			fileInfo, err = client.Files.Get(ctx, "files/"+fileName, nil)
+			if err != nil {
+				return nil, fmt.Errorf("failed to poll Omni video file status: %w", err)
+			}
+			if fileInfo.State == genai.FileStateActive {
+				break
+			}
+			if fileInfo.State == genai.FileStateFailed {
+				return nil, fmt.Errorf("omni video file processing failed: %v", fileInfo.Error)
+			}
+			time.Sleep(5 * time.Second)
+		}
+
+		fmt.Fprintf(os.Stderr, "Downloading Omni video from %s...\n", videoURI)
+		data, err = client.Files.Download(ctx, genai.NewDownloadURIFromFile(fileInfo), nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to download Omni video: %w", err)
+		}
+	} else {
+		return nil, fmt.Errorf("omni output_video contained neither data nor uri")
+	}
+
+	timestamp := time.Now().Format("20060102_150405")
+	filename := fmt.Sprintf("omni_video_%s.mp4", timestamp)
+	savePath := filepath.Join(outputDir, filename)
+
+	if err := os.WriteFile(savePath, data, 0644); err != nil {
+		return nil, fmt.Errorf("failed to save video to disk at %s: %w", savePath, err)
+	}
+
+	fileSize := int64(len(data))
+	genTime := time.Since(startTime).Seconds()
+	fmt.Fprintf(os.Stderr, "Successfully generated and saved Omni video to %s (%d bytes) in %.1fs\n", savePath, fileSize, genTime)
+
+	var negPrompt *string
+	if opts.NegativePrompt != "" {
+		negPrompt = &opts.NegativePrompt
+	}
+
+	aspectRatio := "16:9"
+	if opts.AspectRatio != "" {
+		aspectRatio = opts.AspectRatio
+	}
+
+	var interactionID string
+	if res.Interaction.ID != nil {
+		interactionID = *res.Interaction.ID
+	}
+
+	return &VideoGenerationResponse{
+		VideoPath:      savePath,
+		Filename:       filename,
+		Model:          model,
+		Prompt:         promptDisplay,
+		NegativePrompt: negPrompt,
+		GenerationTime: genTime,
+		FileSize:       fileSize,
+		AspectRatio:    aspectRatio,
+		VideoURI:       videoURI,
+		InteractionID:  interactionID,
+	}, nil
+}
+
 func listVideosHelper() (*VideoListResponse, error) {
 	entries, err := os.ReadDir(outputDir)
 	if err != nil {
@@ -1344,6 +1693,14 @@ func parseModelAndPrompt(prompt string) (string, string) {
 
 	mappings := []modelMapping{
 		{
+			patterns: []string{"gemini-omni-1.2-flash", "omni-1.2-flash", "omni 1.2 flash", "omni flash", "omni-1.2", "omni 1.2"},
+			model:    "gemini-omni-1.2-flash",
+		},
+		{
+			patterns: []string{"gemini-omni-1.1-flash", "omni-1.1-flash", "omni 1.1 flash"},
+			model:    "gemini-omni-1.2-flash",
+		},
+		{
 			patterns: []string{"veo-3.1-lite-generate-preview", "veo-3.1-lite", "veo 3.1 lite", "veo3.1 lite", "veo3.1-lite"},
 			model:    "veo-3.1-lite-generate-preview",
 		},
@@ -1396,7 +1753,7 @@ func parseModelAndPrompt(prompt string) (string, string) {
 		if lowerWord == "model" && i+1 < len(words) {
 			nextWord := words[i+1]
 			cleanModel := strings.Trim(nextWord, " ,.;()'\"")
-			if strings.Contains(cleanModel, "veo-") || strings.Contains(cleanModel, "generate") {
+			if strings.Contains(cleanModel, "gemini-omni-") || strings.Contains(cleanModel, "veo-") || strings.Contains(cleanModel, "generate") {
 				var remaining []string
 				remaining = append(remaining, words[:i]...)
 				remaining = append(remaining, words[i+2:]...)
@@ -1413,7 +1770,7 @@ func getDefaultModel() string {
 	if m := os.Getenv("VEO_DEFAULT_MODEL"); m != "" {
 		return m
 	}
-	return "veo-3.1-fast-generate-preview"
+	return "gemini-omni-1.2-flash"
 }
 
 func combineVideosFFmpeg(paths []string) (string, error) {
